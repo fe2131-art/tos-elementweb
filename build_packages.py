@@ -1,0 +1,69 @@
+#!/usr/bin/env python3
+"""Rebuild the elementweb TOS packages deterministically into dist/."""
+import gzip, hashlib, io, json, re, tarfile
+from pathlib import Path
+ROOT = Path(__file__).resolve().parent
+KEY = 'elementweb'; APP_ID = 'elementweb-fe2131art'; VERSION = '1.12.36'
+HOST_PORT = 18416; PUBLISHER = 'fe2131-art'
+HELP_URL = 'https://element.io/'; OFFICIAL_URL = 'https://github.com/element-hq/element-web'
+CATEGORY = 'Utilities'
+PLATFORMS = ("x86_64", "aarch64")
+DISCLOSURE = ' Privacy policy: this package stores all application data only in its TOS data folder on this NAS. The packager collects no personal data, and no data is shared with third parties except as stated in the third-party API disclosure below. Data is retained until the user deletes it in the application or uninstalls with data deletion; users can access, correct and delete their data through the application and the NAS file manager, which is also the deletion channel. Security measures: keep the NAS and this application updated and use it on a trusted network as described above. Licence: packaged unmodified from the official upstream Docker image under the AGPL-3.0-or-later OR GPL-3.0-or-later OR Element Commercial License (multi-licensed; used under AGPL-3.0-or-later) licence; the full licence text is in the public source repository (upstream-LICENSE.txt) and all trademarks belong to their owners. Third-party API disclosure: the browser connects to the chosen Matrix homeserver (default matrix.org via https://matrix-client.matrix.org; custom homeserver URLs are allowed), sending login credentials and messages there; the default config also names identity server vector.im, integrations scalar.vector.im and scalar-staging.vector.im, Jitsi meet.element.io and room directory matrix.org. The administrator can change or remove this in config/config.json in the app data folder. Root-start exemption: the official vectorim/element-web image defaults to the unprivileged nginx user (uid 101), but the wrapper must seed and apply config/config.json in the TOS app data folder and overwrite /app/config.json, and nginx binds port 80 (upstream documents --user 0 where the runtime requires root for that)'
+def config_ini(platform):
+    cfg = {"id": APP_ID, "icon": f"/images/icons/{APP_ID}.svg",
+        "publisher": PUBLISHER, "path": "http://${ip}:%d" % HOST_PORT,
+        "exec": True, "open_path": True, "resize": True, "maxmin": True,
+        "width": 0, "height": 0, "help": HELP_URL, "version": VERSION,
+        "beta": False, "low_version": "TOS7.0", "category": [CATEGORY],
+        "depend": ["DockerEngine"], "relation": ["docker", "DockerEngine"],
+        "platform": platform, "official": OFFICIAL_URL,
+        "application_type": "docker", "system_id": "", "package": "",
+        "compose_project": APP_ID, "user": APP_ID,
+        "allow_open_in_mobile": False}
+    return json.dumps(cfg, indent=2, ensure_ascii=False) + "\n"
+def inject(lang):
+    block = DISCLOSURE.replace('"', "'")
+    out = []
+    for line in lang.splitlines():
+        m = re.match(r'^(\s*descript\s*=\s*")(.*)("\s*)$', line)
+        if m and "Privacy policy:" not in m.group(2):
+            line = m.group(1) + m.group(2) + block + m.group(3)
+        else:
+            m2 = re.match(r"^(\s*descript\s*=\s*)(\S.*)$", line)
+            if m2 and "Privacy policy:" not in m2.group(2):
+                line = m2.group(1) + m2.group(2) + block
+        out.append(line)
+    return "\n".join(out) + ("\n" if lang.endswith("\n") else "")
+def render_files(platform):
+    src = ROOT / "src" / KEY
+    lang = (src / f"{KEY}.lang").read_text(encoding="utf-8")
+    assert "__PUBLISHER__" in lang
+    lang = inject(lang).replace("__PUBLISHER__", PUBLISHER)
+    compose = (src / "docker-compose.yml").read_text(encoding="utf-8")
+    assert "__APP_ID__" in compose
+    compose = compose.replace("__APP_ID__", APP_ID)
+    icon = (src / f"{KEY}.svg").read_bytes()
+    return {"config.ini": config_ini(platform), f"{APP_ID}.lang": lang,
+            f"{APP_ID}.svg": icon, "docker-compose.yml": compose}
+def write_tar(tar_path, files):
+    with open(tar_path, "wb") as raw:
+        with gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as gz:
+            with tarfile.open(fileobj=gz, mode="w") as tar:
+                for name in sorted(files):
+                    data = files[name]
+                    if isinstance(data, str):
+                        data = data.encode("utf-8")
+                    info = tarfile.TarInfo(name)
+                    info.size = len(data); info.mtime = 0
+                    info.uid = info.gid = 0
+                    info.uname = info.gname = ""; info.mode = 0o644
+                    tar.addfile(info, io.BytesIO(data))
+def main():
+    for platform in PLATFORMS:
+        out = ROOT / "dist" / platform
+        out.mkdir(parents=True, exist_ok=True)
+        tar_path = out / f"{KEY}_{platform}.tar.gz"
+        write_tar(tar_path, render_files(platform))
+        print(tar_path, hashlib.sha256(tar_path.read_bytes()).hexdigest())
+if __name__ == "__main__":
+    main()
