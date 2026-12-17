@@ -119,27 +119,27 @@ services:
     environment:
       - TZ=${TZ:-Asia/Shanghai}
       - ELEMENT_WEB_PORT=80
-    user: "0:0"
-    # Root is explicit. The
-    # official image defaults
-    # to the unprivileged nginx
-    # user, but this package
-    # starts as root so the
-    # wrapper can seed and
-    # apply config/config.json
-    # in the TOS app data folder
-    # (whose ownership the
-    # package does not control)
-    # and overwrite
-    # /app/config.json, and so
-    # nginx can bind port 80 on
-    # runtimes that require
-    # root for it (upstream
-    # documents --user 0 for
-    # this case). This root
-    # exemption is disclosed in
-    # the .lang in all 26
-    # languages.
+    user: "101:101"
+    # Non-root: the official
+    # image defaults to the
+    # unprivileged nginx user
+    # (uid 101), and this
+    # package runs as that
+    # user. The wrapper seeds
+    # and applies
+    # config/config.json in
+    # the TOS app data folder
+    # and overwrites
+    # /tmp/element-web-config/config.json
+    # (never /app, which is
+    # image-owned), and nginx
+    # binds port 80 with the
+    # container runtime's
+    # default capabilities
+    # (CAP_NET_BIND_SERVICE).
+    # This non-root user is
+    # disclosed in the .lang
+    # in all 26 languages.
     # Third-party API
     # disclosure: the browser
     # connects to the chosen
@@ -169,31 +169,69 @@ services:
     # the app data folder yet),
     # seed it from the image's
     # own /app/config.json.
-    # Every start then applies
-    # the app data folder's
-    # config.json over
-    # /app/config.json, so
+    # Every start then runs the
+    # image's own
+    # /docker-entrypoint.d/
+    # setup scripts as uid 101
+    # (they copy the image's
+    # /app/config.json to
+    # /tmp/element-web-config)
+    # and overwrites
+    # /tmp/element-web-config/config.json
+    # with the app data
+    # folder's config.json, so
     # administrator edits
     # survive recreation and
-    # take effect on restart
-    # (the image entrypoint
-    # then copies it to
-    # /tmp/element-web-config,
-    # which nginx serves as
-    # /config.json). Then exec
-    # the image's own
-    # entrypoint (nginx).
+    # take effect on restart.
+    # Then exec nginx directly
+    # (the image's own Cmd).
+    # Nothing is written into
+    # /app, which is
+    # image-owned.
     entrypoint:
       - /bin/sh
       - -c
       - |
         set -e
+        entrypoint_log() {
+          if [ -z "$${NGINX_ENTRYPOINT_QUIET_LOGS:-}" ]; then
+            echo "$$@"
+          fi
+        }
         mkdir -p /elementweb-config
         if [ ! -s /elementweb-config/config.json ]; then
           cp /app/config.json /elementweb-config/config.json
         fi
-        cp /elementweb-config/config.json /app/config.json
-        exec /docker-entrypoint.sh nginx -g "daemon off;"
+        if /usr/bin/find "/docker-entrypoint.d/" -mindepth 1 -maxdepth 1 -type f -print -quit 2>/dev/null | read v; then
+          entrypoint_log "$$0: /docker-entrypoint.d/ is not empty, will attempt to perform configuration"
+          entrypoint_log "$$0: Looking for shell scripts in /docker-entrypoint.d/"
+          find "/docker-entrypoint.d/" -follow -type f -print | sort -V | while read -r f; do
+            case "$$f" in
+              *.envsh)
+                if [ -x "$$f" ]; then
+                  entrypoint_log "$$0: Sourcing $$f";
+                  . "$$f"
+                else
+                  entrypoint_log "$$0: Ignoring $$f, not executable"
+                fi
+                ;;
+              *.sh)
+                if [ -x "$$f" ]; then
+                  entrypoint_log "$$0: Launching $$f";
+                  "$$f"
+                else
+                  entrypoint_log "$$0: Ignoring $$f, not executable"
+                fi
+                ;;
+              *) entrypoint_log "$$0: Ignoring $$f";;
+            esac
+          done
+          entrypoint_log "$$0: Configuration complete; ready for start up"
+        else
+          entrypoint_log "$$0: No files found in /docker-entrypoint.d/, skipping configuration"
+        fi
+        cp /elementweb-config/config.json /tmp/element-web-config/config.json
+        exec nginx -g 'daemon off;'
     healthcheck:
       # HTTP probe of
       # /config.json with the
