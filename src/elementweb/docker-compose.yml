@@ -175,8 +175,20 @@ services:
     # setup scripts as uid 101
     # (they copy the image's
     # /app/config.json to
-    # /tmp/element-web-config)
-    # and overwrites
+    # /tmp/element-web-config).
+    # The image's /etc/nginx is
+    # root-owned, so the stock
+    # template renderer cannot
+    # write /etc/nginx/conf.d
+    # as uid 101; the wrapper
+    # therefore points the
+    # upstream renderer at
+    # /tmp/nginx-conf and runs
+    # nginx with a copy of the
+    # image's nginx.conf whose
+    # include line points
+    # there. The wrapper then
+    # overwrites
     # /tmp/element-web-config/config.json
     # with the app data
     # folder's config.json, so
@@ -202,6 +214,8 @@ services:
         if [ ! -s /elementweb-config/config.json ]; then
           cp /app/config.json /elementweb-config/config.json
         fi
+        mkdir -p /tmp/nginx-conf
+        export NGINX_ENVSUBST_OUTPUT_DIR=/tmp/nginx-conf
         if /usr/bin/find "/docker-entrypoint.d/" -mindepth 1 -maxdepth 1 -type f -print -quit 2>/dev/null | read v; then
           entrypoint_log "$$0: /docker-entrypoint.d/ is not empty, will attempt to perform configuration"
           entrypoint_log "$$0: Looking for shell scripts in /docker-entrypoint.d/"
@@ -231,7 +245,8 @@ services:
           entrypoint_log "$$0: No files found in /docker-entrypoint.d/, skipping configuration"
         fi
         cp /elementweb-config/config.json /tmp/element-web-config/config.json
-        exec nginx -g 'daemon off;'
+        sed 's|include /etc/nginx/conf.d/\*.conf;|include /tmp/nginx-conf/*.conf;|' /etc/nginx/nginx.conf > /tmp/nginx.conf
+        exec nginx -c /tmp/nginx.conf -g 'daemon off;'
     healthcheck:
       # HTTP probe of
       # /config.json with the
